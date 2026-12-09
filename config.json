@@ -20,6 +20,13 @@
     "step_timeout": 120,
     "log_file": "bot_run.log",
     "auto_find_from_registry": true,
+    "target_resolution": [720, 1280],
+    "target_dpi": 320,
+    "capture_mode": "auto",
+    "input_mode": "auto",
+    "multi_scale_match": false,
+    "enforce_vm_resolution": true,
+    "fix_window_aspect": true,
     "auto_resize_window": false,
     "target_window_width": 796,
     "target_window_height": 1348

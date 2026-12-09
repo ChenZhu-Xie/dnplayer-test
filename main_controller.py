@@ -2,6 +2,25 @@ import json
 import os
 import sys
 import time
+import ctypes
+
+# 1. 确保挂载到交互式用户的 Default 桌面（必须在导入任何 GUI/Window 库前执行）
+try:
+    user32 = ctypes.windll.user32
+    hdesk = user32.OpenDesktopW("Default", 0, False, 0x01FF)
+    if hdesk:
+        user32.SetThreadDesktop(hdesk)
+except Exception:
+    pass
+
+# 2. 启用 Per-Monitor DPI 感知（支持 4K / 缩放屏幕，确保鼠标点击物理坐标与屏幕截图 1:1 对齐）
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -58,6 +77,15 @@ def run_automation(config, log):
     )
     vm_index = config['settings'].get('vm_index', '1')
     should_restart = config['settings'].get('restart_emulator', True)
+    target_resolution = config['settings'].get('target_resolution', [720, 1280])
+    target_dpi = config['settings'].get('target_dpi', 320)
+    enforce_vm_res = config['settings'].get('enforce_vm_resolution', True)
+    fix_window_aspect = config['settings'].get('fix_window_aspect', True)
+    capture_mode = config['settings'].get('capture_mode', 'auto')
+    input_mode = config['settings'].get('input_mode', 'auto')
+    multi_scale = config['settings'].get('multi_scale_match', False)
+
+    mumu_mgr = emulator_manager.find_mumu_manager(exe_path_conf)
     
     log.info("")
     log.info("[启动] 开始执行自动化流程...")
@@ -69,7 +97,10 @@ def run_automation(config, log):
             emulator_path=exe_path_conf,
             vm_index=vm_index,
             auto_find_registry=config['settings'].get('auto_find_from_registry', True),
-            log=log
+            log=log,
+            target_resolution=target_resolution if enforce_vm_res else None,
+            target_dpi=target_dpi,
+            fix_window_aspect=fix_window_aspect,
         )
     else:
         log.info("[步骤1] 检查模拟器运行状态...")
@@ -79,6 +110,14 @@ def run_automation(config, log):
             auto_find_registry=config['settings'].get('auto_find_from_registry', True),
             log=log
         )
+        if fix_window_aspect and mumu_mgr:
+            emulator_manager.fix_mumu_window_aspect(
+                mumu_mgr,
+                vm_index=vm_index,
+                target_width=target_resolution[0],
+                target_height=target_resolution[1],
+                log=log,
+            )
     
     log.info("")
     log.info("[步骤2] 启动游戏自动化流程...")
@@ -90,6 +129,12 @@ def run_automation(config, log):
         window_width=config['settings'].get('target_window_width', 796),
         window_height=config['settings'].get('target_window_height', 1348),
         auto_resize_window=config['settings'].get('auto_resize_window', False),
+        mumu_manager_path=mumu_mgr,
+        vm_index=vm_index,
+        target_resolution=tuple(target_resolution),
+        capture_mode=capture_mode,
+        input_mode=input_mode,
+        multi_scale=multi_scale,
         assets_dir="assets",
         log=log
     )

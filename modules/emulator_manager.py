@@ -248,7 +248,127 @@ def get_mumu_running_vms(mumu_manager_path, log=None):
             log.debug(f"获取 MuMuManager info 失败: {e}")
     return [], {}
 
-def kill_and_reboot_mumu_device(mumu_manager_path, vm_index="1", wait_seconds_after_kill=3, timeout=60, log=None):
+def ensure_mumu_resolution(mumu_manager_path, vm_index="1", width=720, height=1280, dpi=320, log=None):
+    """
+    检查并确保 MuMu VM 内部 Android 分辨率配置为目标值 (默认 720x1280, DPI 320)。
+    建议在 VM 启动前调用，防止系统分辨率配置漂移导致底层帧缓冲比例失真。
+    """
+    if not mumu_manager_path or not os.path.exists(mumu_manager_path):
+        return False
+    target_vm = str(vm_index) if (vm_index and vm_index != "auto") else "1"
+    try:
+        res = subprocess.run(
+            [mumu_manager_path, "setting", "-v", target_vm, "-a"],
+            capture_output=True, text=True, encoding="utf-8", timeout=8
+        )
+        if res.returncode == 0 and res.stdout:
+            cfg = json.loads(res.stdout)
+            cur_w = int(round(float(cfg.get("resolution_width", 0) or 0)))
+            cur_h = int(round(float(cfg.get("resolution_height", 0) or 0)))
+            cur_dpi = int(round(float(cfg.get("resolution_dpi", 0) or 0)))
+            if cur_w == int(width) and cur_h == int(height) and (not dpi or cur_dpi == int(dpi)):
+                return True
+            if log:
+                log.info(
+                    f"检测到 device-{target_vm} 内部设定分辨率为 {cur_w}x{cur_h} (DPI:{cur_dpi})，"
+                    f"正在修正为 {width}x{height} (DPI:{dpi})..."
+                )
+            cmd = [
+                mumu_manager_path, "setting", "-v", target_vm,
+                "-k", "resolution_mode", "-val", "custom",
+                "-k", "resolution_width.custom", "-val", str(int(width)),
+                "-k", "resolution_height.custom", "-val", str(int(height)),
+            ]
+            if dpi:
+                cmd.extend(["-k", "resolution_dpi.custom", "-val", str(int(dpi))])
+            subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=8)
+            return True
+    except Exception as e:
+        if log:
+            log.debug(f"检查/修正 MuMu VM 分辨率异常: {e}")
+    return False
+
+
+def get_system_dpi_scale():
+    """获取主显示器 Windows DPI 缩放倍率 (例如 1.0 = 100%, 1.5 = 150%)"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        hdc = user32.GetDC(0)
+        dpi_x = gdi32.GetDeviceCaps(hdc, 88)  # LOGPIXELSX
+        user32.ReleaseDC(0, hdc)
+        if dpi_x > 0:
+            return dpi_x / 96.0
+    except Exception:
+        pass
+    return 1.0
+
+
+def fix_mumu_window_aspect(mumu_manager_path, vm_index="1", target_width=720, target_height=1280, log=None):
+    """
+    修正 MuMu 窗口位置与长宽比，消除 150% DPI 缩放下因触发最小窗口宽度 (~473 逻辑像素) 而产生的左右黑边。
+    注意：MuMuManager control layout_window 接收的是 Qt 逻辑像素 (DIP)，MuMu 内部会自动乘以系统 DPI 缩放倍率。
+    即使不调用本函数，MuMuIPC / ADB 与窗口去黑边视口归一化也能正常识图与点击；
+    本函数确保桌面上的模拟器窗口始终位于屏幕可视区域内，且呈现干净无黑边的 9:16 比例。
+    """
+    if not mumu_manager_path or not os.path.exists(mumu_manager_path):
+        return False
+    target_vm = str(vm_index) if (vm_index and vm_index != "auto") else "1"
+    try:
+        import ctypes
+        import ctypes.wintypes
+
+        # 获取主屏工作区物理像素（扣除任务栏），再换算为 Qt 逻辑像素 (DIP)
+        rect = ctypes.wintypes.RECT()
+        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)  # SPI_GETWORKAREA
+        dpi_scale = get_system_dpi_scale()
+        work_l_dip = rect.left / dpi_scale
+        work_t_dip = rect.top / dpi_scale
+        work_w_dip = max(640.0, (rect.right - rect.left) / dpi_scale)
+        work_h_dip = max(480.0, (rect.bottom - rect.top) / dpi_scale)
+
+        # MuMu 12 外壳在逻辑像素 (DIP) 下：水平边框约 7 DIP，垂直顶栏+底边约 61 DIP
+        chrome_w_dip = 7.0
+        chrome_h_dip = 61.0
+        aspect = float(target_width) / float(target_height)
+
+        # 尽量让物理渲染区接近 1:1 (target_width x target_height)，同时保证逻辑宽度 >= 480 DIP
+        # 以高于 MuMu 顶栏最小宽度 (~473 DIP)，从根源避免左右黑边
+        desired_content_w_dip = max(float(target_width) / dpi_scale, 480.0)
+        desired_content_h_dip = desired_content_w_dip / aspect
+
+        max_win_h_dip = work_h_dip * 0.92
+        if desired_content_h_dip + chrome_h_dip > max_win_h_dip:
+            desired_content_h_dip = max(360.0, max_win_h_dip - chrome_h_dip)
+            desired_content_w_dip = desired_content_h_dip * aspect
+
+        win_w_dip = int(round(desired_content_w_dip + chrome_w_dip))
+        win_h_dip = int(round(desired_content_h_dip + chrome_h_dip))
+        pos_x_dip = int(round(max(work_l_dip + 20, work_l_dip + work_w_dip - win_w_dip - 40)))
+        pos_y_dip = int(round(max(work_t_dip + 20, work_t_dip + (work_h_dip - win_h_dip) / 2.0)))
+
+        cmd = [
+            mumu_manager_path, "control", "-v", target_vm, "layout_window",
+            "-px", str(pos_x_dip), "-py", str(pos_y_dip),
+            "-sw", str(win_w_dip), "-sh", str(win_h_dip),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=8)
+        if res.returncode == 0:
+            if log:
+                log.info(
+                    f"[窗口对齐] 已按当前 DPI ({dpi_scale*100:.0f}%) 调整 device-{target_vm} 逻辑窗口为 "
+                    f"{win_w_dip}x{win_h_dip} DIP (约 {int(win_w_dip*dpi_scale)}x{int(win_h_dip*dpi_scale)} 物理像素, 消除左右黑边)"
+                )
+            return True
+    except Exception as e:
+        if log:
+            log.debug(f"调整 MuMu 窗口长宽比异常: {e}")
+    return False
+
+
+def kill_and_reboot_mumu_device(mumu_manager_path, vm_index="1", wait_seconds_after_kill=3, timeout=60,
+                                log=None, target_resolution=None, target_dpi=320, fix_window_aspect=False):
     """
     针对 MuMu 实例（如 device-1）执行严格的关闭 -> 确认无进程 -> 等待缓冲 -> 重启 (reboot) 流程：
     1. 查询当前实例状态与相关 PID；
@@ -366,6 +486,17 @@ def kill_and_reboot_mumu_device(mumu_manager_path, vm_index="1", wait_seconds_af
         log.info(f"安全缓冲等待中 ({wait_seconds_after_kill} 秒)，等待端口与显存句柄彻底释放...")
     time.sleep(wait_seconds_after_kill)
 
+    # 3.5 启动前校验/修正 VM 内部 Android 分辨率配置
+    if target_resolution and len(target_resolution) == 2:
+        ensure_mumu_resolution(
+            mumu_manager_path,
+            vm_index=target_vm,
+            width=target_resolution[0],
+            height=target_resolution[1],
+            dpi=target_dpi,
+            log=log,
+        )
+
     # 4. 重新启动 (reboot / launch) device-1 进程
     if log:
         log.info(f"正在重新启动(reboot) device-{target_vm} 进程...")
@@ -400,6 +531,10 @@ def kill_and_reboot_mumu_device(mumu_manager_path, vm_index="1", wait_seconds_af
                 log.info(f"[OK] 已呼出 device-{target_vm} 前台窗口")
         except Exception:
             pass
+        if fix_window_aspect:
+            tw, th = target_resolution if (target_resolution and len(target_resolution) == 2) else (720, 1280)
+            time.sleep(1)
+            fix_mumu_window_aspect(mumu_manager_path, vm_index=target_vm, target_width=tw, target_height=th, log=log)
         return True
     else:
         if log:
@@ -504,7 +639,8 @@ def ensure_emulator_running(emulator_path=None, vm_index=None, auto_find_registr
             log.error("错误：未能找到模拟器可执行文件路径，请在 config.json 中检查配置")
         return False
 
-def restart_emulator(emulator_path=None, vm_index=None, auto_find_registry=True, log=None):
+def restart_emulator(emulator_path=None, vm_index=None, auto_find_registry=True, log=None,
+                     target_resolution=None, target_dpi=320, fix_window_aspect=False):
     """
     重启模拟器（优先支持 MuMu Player，兼顾 LDPlayer）
     启动后立即返回，不阻塞等待，由视觉模块负责检测启动完成
@@ -544,7 +680,16 @@ def restart_emulator(emulator_path=None, vm_index=None, auto_find_registry=True,
     if mumu_mgr:
         if log:
             log.info(f"检测到 MuMuManager: {mumu_mgr}")
-        if kill_and_reboot_mumu_device(mumu_mgr, vm_index=target_vm, wait_seconds_after_kill=3, timeout=60, log=log):
+        if kill_and_reboot_mumu_device(
+            mumu_mgr,
+            vm_index=target_vm,
+            wait_seconds_after_kill=3,
+            timeout=60,
+            log=log,
+            target_resolution=target_resolution,
+            target_dpi=target_dpi,
+            fix_window_aspect=fix_window_aspect,
+        ):
             return True
         if log:
             log.warning("MuMuManager 控制失败，退回传统进程管理方式...")

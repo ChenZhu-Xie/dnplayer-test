@@ -10,7 +10,8 @@ class TemplateMatcher:
     支持目标颜色特征过滤（如严格要求红色登录文字，杜绝黑色登录误识别）
     """
     
-    def __init__(self, assets_dir="assets", confidence=0.8, log=None, color_rules=None):
+    def __init__(self, assets_dir="assets", confidence=0.8, log=None, color_rules=None,
+                 multi_scale=False, scale_factors=None, multi_scale_exclude=None):
         """
         初始化加载器
         
@@ -19,13 +20,24 @@ class TemplateMatcher:
             confidence: 匹配阈值 (0~1)
             log: 日志对象
             color_rules: 目标颜色规则字典，如 {"login": "red"}
+            multi_scale: 当 1.0x 原比例未命中时，是否启用多尺度自适应回退匹配（默认关闭，
+                         因为画面已通过 IPC/ADB/视口裁剪归一化至 720x1280，且 IT 与 IT_float 靠像素尺寸区分）
+            scale_factors: 多尺度回退比例列表（不含 1.0，1.0 始终优先尝试）
+            multi_scale_exclude: 禁止多尺度缩放的目标集合（防止同图案不同尺寸图标互相误判）
         """
         self.assets_dir = assets_dir
         self.confidence = confidence
         self.log = log
+        self.multi_scale = multi_scale
+        self.scale_factors = list(scale_factors) if scale_factors else [
+            0.92, 1.08, 0.85, 1.15, 0.75, 1.25
+        ]
+        # IT (桌面大图标) 与 IT_float (悬浮小图标) 图案完全一致，仅靠 720x1280 下的像素尺寸区分，禁止多尺度缩放
+        self.multi_scale_exclude = set(multi_scale_exclude) if multi_scale_exclude is not None else {"IT", "IT_float"}
         # 核心数据结构: {逻辑名: [图片1, 图片2, ...]}
         self.templates = {}
         self.template_sizes = {}  # 存储每个模板的尺寸
+        self._scaled_cache = {}   # 缓存缩放后的模板: (target_name, idx, scale) -> gray_img
         
         # 默认颜色过滤规则：目标名称 -> 颜色要求类型
         # 'login' 必须为红色文字，杜绝黑白或普通灰色'登录'误识别
@@ -116,6 +128,88 @@ class TemplateMatcher:
             return self._verify_color_red(roi)
         return True
 
+    def _get_scaled_template(self, target_name, idx, template, scale):
+        """按比例缩放模板并缓存结果；若缩放后过小则返回 None 以避免误匹配"""
+        if abs(scale - 1.0) < 1e-4:
+            return template
+        key = (target_name, idx, round(scale, 3))
+        if key in self._scaled_cache:
+            return self._scaled_cache[key]
+
+        th, tw = template.shape[:2]
+        sw = int(round(tw * scale))
+        sh = int(round(th * scale))
+        if sw < 18 or sh < 14:
+            self._scaled_cache[key] = None
+            return None
+
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        scaled = cv2.resize(template, (sw, sh), interpolation=interp)
+        self._scaled_cache[key] = scaled
+        return scaled
+
+    def _match_single_pass(self, target_name, screen_gray, screen_bgr, rule, region, scale=1.0, min_conf=None):
+        """在指定缩放比例下对 target_name 的所有样板执行匹配，返回首个命中的 (cx, cy) 或 None"""
+        threshold = self.confidence if min_conf is None else min_conf
+        for i, raw_template in enumerate(self.templates[target_name]):
+            try:
+                template = self._get_scaled_template(target_name, i, raw_template, scale)
+                if template is None:
+                    continue
+                h, w = template.shape[:2]
+                if h > screen_gray.shape[0] or w > screen_gray.shape[1]:
+                    continue
+
+                res = cv2.matchTemplate(screen_gray, template, cv2.TM_CCOEFF_NORMED)
+                scale_desc = "" if abs(scale - 1.0) < 1e-4 else f" @scale={scale:.2f}"
+
+                # 无颜色过滤规则时，直接使用高效的 minMaxLoc
+                if not rule or screen_bgr is None:
+                    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                    if max_val >= threshold:
+                        center_x = max_loc[0] + w // 2
+                        center_y = max_loc[1] + h // 2
+                        if self.log:
+                            self.log.info(f"匹配 [{target_name}] 样板{i+1}{scale_desc} 成功 (置信度: {max_val:.2f})")
+                        if region:
+                            center_x += region[0]
+                            center_y += region[1]
+                        return (center_x, center_y)
+                    continue
+
+                # 有颜色过滤规则时：寻找所有满足置信度阈值的局部峰值，并验证颜色
+                loc = np.where(res >= threshold)
+                pts = list(zip(*loc[::-1]))
+                if not pts:
+                    continue
+
+                pts.sort(key=lambda pt: res[pt[1], pt[0]], reverse=True)
+                checked_peaks = []
+                for pt in pts:
+                    x, y = pt
+                    cx, cy = x + w // 2, y + h // 2
+                    if any(((cx - p[0])**2 + (cy - p[1])**2)**0.5 < 20 for p in checked_peaks):
+                        continue
+                    checked_peaks.append((cx, cy))
+
+                    score = float(res[y, x])
+                    roi = screen_bgr[y:y+h, x:x+w]
+                    if self._verify_color(roi, rule):
+                        if self.log:
+                            self.log.info(f"匹配 [{target_name}] (颜色校验:{rule}通过) 样板{i+1}{scale_desc} 成功 (置信度: {score:.2f})")
+                        if region:
+                            cx += region[0]
+                            cy += region[1]
+                        return (cx, cy)
+                    else:
+                        if self.log:
+                            self.log.debug(f"目标 [{target_name}] 样板{i+1}{scale_desc} 虽有匹配 (置信度: {score:.2f})，但未通过颜色校验({rule})，已过滤")
+            except Exception as e:
+                if self.log:
+                    self.log.debug(f"匹配 {target_name} 样板{i+1} 时出错: {e}")
+                continue
+        return None
+
     def find_target(self, target_name, screen_image=None, region=None, color_filter=None):
         """
         在屏幕截图中寻找目标
@@ -163,73 +257,75 @@ class TemplateMatcher:
         if rule and screen_bgr is None and self.log:
             self.log.warning(f"目标 [{target_name}] 要求颜色校验({rule})，但提供的屏幕截图缺少彩色通道")
 
-        # 遍历该目标下的所有样板图片
-        for i, template in enumerate(self.templates[target_name]):
+        # 1. 快速通道：先按 1.0x 原比例匹配所有样板
+        pos = self._match_single_pass(target_name, screen_gray, screen_bgr, rule, region, scale=1.0)
+        if pos is not None:
+            return pos
+
+        # 2. 多尺度自适应回退：应对历史样板截图比例差异（排除靠尺寸区分的目标）
+        if self.multi_scale and target_name not in self.multi_scale_exclude:
+            ms_conf = max(self.confidence, 0.82)
+            for scale in self.scale_factors:
+                pos = self._match_single_pass(
+                    target_name, screen_gray, screen_bgr, rule, region, scale=scale, min_conf=ms_conf
+                )
+                if pos is not None:
+                    return pos
+
+        return None
+    
+    def _find_all_single_pass(self, target_name, screen_gray, screen_bgr, rule, region, scale=1.0, min_conf=None):
+        """在指定缩放比例下收集所有不重复的匹配中心点"""
+        threshold = self.confidence if min_conf is None else min_conf
+        matches = []
+        for i, raw_template in enumerate(self.templates[target_name]):
             try:
-                # 模板必须小于屏幕
-                if template.shape[0] > screen_gray.shape[0] or template.shape[1] > screen_gray.shape[1]:
+                template = self._get_scaled_template(target_name, i, raw_template, scale)
+                if template is None:
                     continue
-                
-                # 执行模板匹配
-                res = cv2.matchTemplate(screen_gray, template, cv2.TM_CCOEFF_NORMED)
                 h, w = template.shape[:2]
-
-                # 无颜色过滤规则时，直接使用高效的 minMaxLoc
-                if not rule or screen_bgr is None:
-                    min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(res)
-                    if max_val >= self.confidence:
-                        center_x = max_loc[0] + w // 2
-                        center_y = max_loc[1] + h // 2
-                        if self.log:
-                            self.log.info(f"匹配 [{target_name}] 样板{i+1} 成功 (置信度: {max_val:.2f})")
-                        if region:
-                            center_x += region[0]
-                            center_y += region[1]
-                        return (center_x, center_y)
+                if h > screen_gray.shape[0] or w > screen_gray.shape[1]:
                     continue
 
-                # 有颜色过滤规则时：寻找所有满足置信度阈值的局部峰值，并验证颜色
-                loc = np.where(res >= self.confidence)
-                pts = list(zip(*loc[::-1])) # [(x1, y1), ...]
+                res = cv2.matchTemplate(screen_gray, template, cv2.TM_CCOEFF_NORMED)
+                loc = np.where(res >= threshold)
+                pts = list(zip(*loc[::-1]))
                 if not pts:
                     continue
 
-                # 按置信度降序排序，优先检查最高置信度的点
                 pts.sort(key=lambda pt: res[pt[1], pt[0]], reverse=True)
-                
-                checked_peaks = []
+                sample_checked_peaks = []
                 for pt in pts:
                     x, y = pt
-                    cx, cy = x + w // 2, y + h // 2
-                    
-                    # 避免对同一物理按钮重复切片校验
-                    if any(((cx - p[0])**2 + (cy - p[1])**2)**0.5 < 20 for p in checked_peaks):
+                    center_x = pt[0] + w // 2
+                    center_y = pt[1] + h // 2
+                    if region:
+                        center_x += region[0]
+                        center_y += region[1]
+
+                    if any(((center_x - p[0])**2 + (center_y - p[1])**2)**0.5 < 20 for p in sample_checked_peaks):
                         continue
-                    checked_peaks.append((cx, cy))
+                    sample_checked_peaks.append((center_x, center_y))
 
-                    score = float(res[y, x])
-                    roi = screen_bgr[y:y+h, x:x+w]
-                    
-                    # 校验颜色
-                    if self._verify_color(roi, rule):
-                        if self.log:
-                            self.log.info(f"匹配 [{target_name}] (颜色校验:{rule}通过) 样板{i+1} 成功 (置信度: {score:.2f})")
-                        if region:
-                            cx += region[0]
-                            cy += region[1]
-                        return (cx, cy)
-                    else:
-                        if self.log:
-                            self.log.debug(f"目标 [{target_name}] 样板{i+1} 虽有匹配 (置信度: {score:.2f})，但未通过颜色校验({rule})，已过滤")
+                    if rule and screen_bgr is not None:
+                        roi = screen_bgr[y:y+h, x:x+w]
+                        if not self._verify_color(roi, rule):
+                            if self.log:
+                                self.log.debug(f"find_all_targets: 目标 [{target_name}] 坐标({center_x}, {center_y}) 未通过颜色校验({rule})，跳过")
+                            continue
 
-            except Exception as e:
-                if self.log:
-                    self.log.debug(f"匹配 {target_name} 样板{i+1} 时出错: {e}")
+                    is_duplicate = False
+                    for existing in matches:
+                        dist = ((center_x - existing[0])**2 + (center_y - existing[1])**2)**0.5
+                        if dist < 20:
+                            is_duplicate = True
+                            break
+                    if not is_duplicate:
+                        matches.append((center_x, center_y))
+            except Exception:
                 continue
-        
-        # 所有样板都未找到满足条件的匹配
-        return None
-    
+        return matches
+
     def find_all_targets(self, target_name, screen_image=None, region=None, color_filter=None):
         """
         查找所有匹配的目标（用于点击第N个场景，如从下往上点击最下面的登录按钮）
@@ -259,63 +355,18 @@ class TemplateMatcher:
             screen_gray = screen_image
 
         rule = color_filter if color_filter is not None else self.color_rules.get(target_name)
-        all_matches = []
-        
-        # 遍历所有样板
-        for i, template in enumerate(self.templates[target_name]):
-            try:
-                if template.shape[0] > screen_gray.shape[0] or template.shape[1] > screen_gray.shape[1]:
-                    continue
-                
-                res = cv2.matchTemplate(screen_gray, template, cv2.TM_CCOEFF_NORMED)
-                h, w = template.shape[:2]
-                
-                # 找到所有大于阈值的位置
-                loc = np.where(res >= self.confidence)
-                pts = list(zip(*loc[::-1]))
-                if not pts:
-                    continue
+        all_matches = self._find_all_single_pass(target_name, screen_gray, screen_bgr, rule, region, scale=1.0)
 
-                # 按置信度降序排序
-                pts.sort(key=lambda pt: res[pt[1], pt[0]], reverse=True)
-                
-                sample_checked_peaks = []
-                for pt in pts:
-                    x, y = pt
-                    center_x = pt[0] + w // 2
-                    center_y = pt[1] + h // 2
-                    
-                    if region:
-                        center_x += region[0]
-                        center_y += region[1]
+        # 若 1.0x 原比例未找到，启用多尺度回退（命中某个比例后即停止，避免同按钮跨比例重复）
+        if not all_matches and self.multi_scale and target_name not in self.multi_scale_exclude:
+            ms_conf = max(self.confidence, 0.82)
+            for scale in self.scale_factors:
+                all_matches = self._find_all_single_pass(
+                    target_name, screen_gray, screen_bgr, rule, region, scale=scale, min_conf=ms_conf
+                )
+                if all_matches:
+                    break
 
-                    # 局部峰值去重
-                    if any(((center_x - p[0])**2 + (center_y - p[1])**2)**0.5 < 20 for p in sample_checked_peaks):
-                        continue
-                    sample_checked_peaks.append((center_x, center_y))
-
-                    # 颜色校验
-                    if rule and screen_bgr is not None:
-                        roi = screen_bgr[y:y+h, x:x+w]
-                        if not self._verify_color(roi, rule):
-                            if self.log:
-                                self.log.debug(f"find_all_targets: 目标 [{target_name}] 坐标({center_x}, {center_y}) 未通过颜色校验({rule})，跳过")
-                            continue
-                    
-                    # 全局去重（跨样板去重）
-                    is_duplicate = False
-                    for existing in all_matches:
-                        dist = ((center_x - existing[0])**2 + (center_y - existing[1])**2)**0.5
-                        if dist < 20:  # 20像素内视为同一点
-                            is_duplicate = True
-                            break
-                    
-                    if not is_duplicate:
-                        all_matches.append((center_x, center_y))
-                        
-            except Exception as e:
-                continue
-        
         # 按Y坐标排序（从上到下）
         all_matches.sort(key=lambda p: p[1])
         
