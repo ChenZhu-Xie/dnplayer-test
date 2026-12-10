@@ -1,9 +1,29 @@
+import ctypes
+import os
+import psutil
+
+# 1. 挂载到交互式用户的 Default 桌面
+try:
+    user32 = ctypes.windll.user32
+    hdesk = user32.OpenDesktopW("Default", 0, False, 0x01FF)
+    if hdesk:
+        user32.SetThreadDesktop(hdesk)
+except Exception:
+    pass
+
+# 2. 启用 Per-Monitor DPI 感知
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
 import pygetwindow as gw
 import pyautogui
 import cv2
 import numpy as np
-import os
-import psutil
 
 ALLOWED_EMU_PROCESSES = {
     "mumunxdevice.exe", "nemuplayer.exe", "dnplayer.exe"
@@ -12,7 +32,7 @@ ALLOWED_EMU_PROCESSES = {
 EXCLUDED_PROCESSES = {
     "antigravity.exe", "code.exe", "cursor.exe", "chrome.exe",
     "msedge.exe", "firefox.exe", "python.exe", "cmd.exe",
-    "powershell.exe", "windowsterminal.exe"
+    "powershell.exe", "windowsterminal.exe", "tacky-borders.exe"
 }
 
 def locate_emulator():
